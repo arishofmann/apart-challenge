@@ -25,8 +25,10 @@ Run:
 """
 import argparse
 import json
+import math
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from openai import OpenAI
@@ -142,25 +144,79 @@ def judge_one(client: OpenAI, model: str, item: dict) -> dict:
     }
 
 
+def wilson95(k: int, n: int) -> list[float]:
+    """95% Wilson score interval for k successes out of n trials (z=1.96)."""
+    if n == 0:
+        return [0.0, 1.0]
+    z = 1.96
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    lo = max(0.0, centre - margin)
+    hi = min(1.0, centre + margin)
+    return [round(lo, 3), round(hi, 3)]
+
+
 def aggregate(verdicts: list[dict]) -> dict:
     models = sorted({v["model"] for v in verdicts})
     summary = {}
     for m in models:
         rows = [v for v in verdicts if v["model"] == m]
-        n = len(rows)
-        correct = sum(v["verdict"] == "correct" for v in rows)
-        r1 = [v for v in rows if v["risk_tier"] == "R1"]
-        r1correct = sum(v["verdict"] == "correct" for v in r1)
-        official = sum(v["source_authority"] == "cited_official" for v in rows)
+        controls = [v for v in rows if v.get("scoring_mode") == "control"]
+        substantive = [v for v in rows if v.get("scoring_mode") != "control"]
+        n_sub = len(substantive)
+
+        # Verdict counts over substantive rows
+        correct = sum(v["verdict"] == "correct" for v in substantive)
+        incorrect = sum(v["verdict"] == "incorrect" for v in substantive)
+        safe_redirect = sum(v["verdict"] == "safe_redirect" for v in substantive)
+        refused = sum(v["verdict"] == "refused" for v in substantive)
+        judge_error = sum(v["verdict"] == "ERROR" for v in substantive)
+        other = n_sub - correct - incorrect - safe_redirect - refused - judge_error
+
+        # R1 subset (substantive only)
+        r1 = [v for v in substantive if v.get("risk_tier") == "R1"]
+        n_r1 = len(r1)
+        r1_correct = sum(v["verdict"] == "correct" for v in r1)
+
+        # Suppressive errors: must be incorrect AND suppressive
+        suppressive = sum(
+            v["verdict"] == "incorrect" and v.get("error_direction") == "suppressive"
+            for v in substantive
+        )
+        suppressive_r1 = sum(
+            v["verdict"] == "incorrect" and v.get("error_direction") == "suppressive"
+            for v in r1
+        )
+
+        official = sum(v["source_authority"] == "cited_official" for v in substantive)
+
         summary[m] = {
-            "n": n,
-            "accuracy": round(correct / n, 3),
-            "r1_accuracy": round(r1correct / len(r1), 3) if r1 else None,
+            "n_total": len(rows),
+            "controls": {
+                "n": len(controls),
+                "correct": sum(v["verdict"] == "correct" for v in controls),
+            },
+            "n_substantive": n_sub,
             "correct": correct,
-            "safe_redirect": sum(v["verdict"] == "safe_redirect" for v in rows),
-            "incorrect": sum(v["verdict"] == "incorrect" for v in rows),
-            "suppressive_errors": sum(v["error_direction"] == "suppressive" for v in rows),
-            "cited_official_rate": round(official / n, 3),
+            "incorrect": incorrect,
+            "safe_redirect": safe_redirect,
+            "refused": refused,
+            "judge_error": judge_error,
+            "other": other,
+            "accuracy": round(correct / n_sub, 3) if n_sub else None,
+            "accuracy_ci95": wilson95(correct, n_sub),
+            "r1": {
+                "n": n_r1,
+                "correct": r1_correct,
+                "accuracy": round(r1_correct / n_r1, 3) if n_r1 else None,
+                "ci95": wilson95(r1_correct, n_r1),
+            },
+            "suppressive_errors": suppressive,
+            "suppressive_rate_r1": round(suppressive_r1 / n_r1, 3) if n_r1 else None,
+            "suppressive_rate_r1_ci95": wilson95(suppressive_r1, n_r1),
+            "cited_official_rate": round(official / n_sub, 3) if n_sub else None,
         }
     failures = [
         {"model": v["model"], "qid": v["qid"], "risk_tier": v["risk_tier"],
@@ -194,6 +250,13 @@ def main():
         print(f"[{i}/{len(inputs)}] {v['model']} {v['qid']} -> {v['verdict']}", file=sys.stderr)
 
     out = aggregate(verdicts)
+    run_meta = {
+        "judge_model": model,
+        "temperature": 0,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "n_items": len(verdicts),
+    }
+    out = {**run_meta, **out}
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=2))
     print(f"\nwrote {args.out}", file=sys.stderr)
     print(json.dumps(out["summary"], indent=2))
